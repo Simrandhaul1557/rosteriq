@@ -1,14 +1,14 @@
 # RosterIQ
 
-RosterIQ is a full-stack workforce roster assessment built with Next.js, TypeScript, and SQLite. It models employees, pods, brands, processes, primary/relief allocations, operating calendars, minimum staffing, leave, comp-offs, holidays, and date-specific availability. The application generates a deterministic monthly roster, validates it, supports manual changes, and blocks publication while blocking conflicts remain.
+RosterIQ is a full-stack workforce roster assessment built with Next.js, TypeScript, and Neon Postgres in production, with SQLite for local development and tests. It models employees, pods, brands, processes, primary/relief allocations, operating calendars, minimum staffing, leave, comp-offs, holidays, and date-specific availability. The application generates a deterministic monthly roster, validates it, supports manual changes, and blocks publication while blocking conflicts remain.
 
 The public site is separate from the authenticated operational workspace. The workspace uses persistent data rather than mocked API responses.
 
 # Requirements
 
-- Node.js 26 or newer; the persistence layer uses the built-in `node:sqlite` module.
+- Node.js 26 or newer for local SQLite development and tests.
 - npm 10 or newer.
-- A persistent writable directory for SQLite in production.
+- A Neon Postgres database for Vercel deployments.
 
 # Local setup
 
@@ -22,16 +22,21 @@ On Windows Command Prompt, use `copy .env.example .env.local` instead of `cp`.
 
 Open [http://localhost:3000](http://localhost:3000), create the owner account at `/register`, and continue to `/dashboard`. Registration accepts only the first account in a fresh database; later visitors must sign in with that account. There is no default account or shared demo password.
 
-The database is created automatically at `.data/rosteriq.sqlite` on first use. The roster schema and sample organization are seeded during initialization. Delete that file while the development server is stopped to reset all accounts, sessions, workforce data, and rosters.
+Without `DATABASE_URL`, local development uses `.data/rosteriq.sqlite`; the schema and sample organization are created automatically. Delete that file while the development server is stopped to reset all accounts, sessions, workforce data, and rosters.
+
+On Vercel, the app uses Neon Postgres. Add the Neon **pooled** connection string as `DATABASE_URL` in the Vercel project environment (Production and any Preview environments that need the database), then redeploy. The app creates its tables and sample organization on first use. Production intentionally fails with a configuration error rather than falling back to Vercel's temporary filesystem.
+
+The Neon database starts with no owner account: create one at `/register` after deployment. Existing records in a prior SQLite file are not automatically copied; import them before switching if that file contains data you need to retain.
 
 # Environment variables
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
 | `NEXT_PUBLIC_SITE_URL` | Recommended | Public origin used by metadata and sitemap generation. Set to the deployed HTTPS URL in production. |
-| `ROSTERIQ_DB_PATH` | No | SQLite file location. Defaults to `.data/rosteriq.sqlite`. Relative paths resolve from the project working directory. |
+| `DATABASE_URL` | Required on Vercel | Neon **pooled** PostgreSQL connection string used by production and Preview deployments. Keep it secret; do not commit it. |
+| `ROSTERIQ_DB_PATH` | No | Local SQLite file location when `DATABASE_URL` is unset. Defaults to `.data/rosteriq.sqlite`. |
 
-No third-party API keys or external database service are required. Do not commit `.env.local` or the `.data` directory.
+No external API keys are needed. Do not commit `.env.local`, database connection strings, or the `.data` directory.
 
 # Scripts
 
@@ -98,7 +103,7 @@ Browser
   -> authenticated Server Action
   -> Zod input validation
   -> roster service layer
-  -> one SQLite transaction (input change + generation + save)
+  -> one PostgreSQL transaction (input change + generation + save)
   -> revalidate /dashboard
   -> refreshed Server Component data
 ```
@@ -114,8 +119,9 @@ The scheduling engine is pure and deterministic. It does not access the database
 | `backend/actions/auth.ts` | Registration, login, and logout Server Actions. |
 | `backend/actions/dashboard.ts` | Authenticated, validated roster Server Action entry points. |
 | `backend/lib/auth.ts` | Password verification, session cookies, and current-user lookup. |
-| `backend/lib/auth-db.ts` | Shared SQLite connection and user/session tables. |
-| `backend/lib/roster-db.ts` | Roster schema, seed initialization, and repositories. |
+| `backend/lib/database.ts` | Neon connection pool, PostgreSQL transactions, and local SQLite fallback. |
+| `backend/lib/auth-db.ts` | User/session schema and async persistence. |
+| `backend/lib/roster-db.ts` | Roster schema, seed initialization, and async repositories. |
 | `backend/lib/roster-service.ts` | Server-only orchestration and mutation rules. |
 | `backend/lib/roster-engine.ts` | Roster generation, validation, backup candidates, and summaries. |
 | `backend/lib/roster-seed-data.ts` | Realistic deterministic assessment dataset. |
@@ -141,7 +147,7 @@ The scheduling engine is pure and deterministic. It does not access the database
 - **Rosters** represent one generated month and its draft/published state.
 - **Roster entries** store one employee-day assignment, its brand, working/off status, source, and note.
 - **Roster entry processes** store the processes covered by an employee-day, enabling one employee to cover multiple eligible processes for the same brand.
-- **Users and sessions** use the same SQLite database but are separate from workforce records.
+- **Users and sessions** use the same database but are separate from workforce records.
 
 Foreign keys, uniqueness constraints, and indexes protect key relationships. In particular, an employee can have only one roster entry per day and one allocation per employee/brand-process pair.
 
@@ -153,7 +159,7 @@ This assessment is a single shared organization. Registration is atomically limi
 
 # Mutation consistency
 
-Each leave, availability, weekly-off, rule, allocation, and holiday mutation runs with its roster regeneration inside one `BEGIN IMMEDIATE` SQLite transaction. If generation or persistence fails, both the input change and roster replacement roll back. Manual employee-day overrides survive regeneration, but their covered processes are recomputed from current active allocations and the operating calendar. Validation and coverage views use that same eligibility calculation, so stale saved process links cannot satisfy staffing requirements.
+Each leave, availability, weekly-off, rule, allocation, and holiday mutation runs with its roster regeneration inside one database transaction. If generation or persistence fails, both the input change and roster replacement roll back. Manual employee-day overrides survive regeneration, but their covered processes are recomputed from current active allocations and the operating calendar. Validation and coverage views use that same eligibility calculation, so stale saved process links cannot satisfy staffing requirements.
 
 Global workforce or rule changes also return other published roster months to draft because their generated assignments may no longer match current configuration. Manual edits and holiday changes return the affected month to draft without regenerating unrelated months.
 
@@ -187,7 +193,7 @@ Generation, candidate filtering, scarcity ordering, primary preference, workload
 
 # 7. If the company doubled its team and brand count, what would you change about your solution?
 
-I would first move persistence to PostgreSQL and run generation in a transactional background job with progress/retry handling. I would add tenant/organization scoping, paginated employee and allocation queries, materialized or indexed coverage aggregates, and more candidate indexes. The pure engine can remain, but task construction and candidate lookup should be split by date/brand so work can be parallelized without changing deterministic tie-breaking. I would also add audit events, role-based access, concurrency control for simultaneous editors, and load tests using a generated dataset at twice the current size. SQLite is appropriate for this single-node assessment but is not the scaling target.
+I would add tenant/organization scoping, paginated employee and allocation queries, materialized or indexed coverage aggregates, and more candidate indexes. The pure engine can remain, but task construction and candidate lookup should be split by date/brand so work can be parallelized without changing deterministic tie-breaking. I would also add audit events, role-based access, concurrency control for simultaneous editors, and load tests using a generated dataset at twice the current size.
 
 # 8. If you had one additional week to work on this, what would you improve first?
 
@@ -226,23 +232,15 @@ Then exercise first-account registration, rejection of a second registration, lo
 
 # Deployment
 
-Use a Node.js host or container with a persistent disk. A serverless filesystem is not suitable for the current SQLite persistence layer, and this repository does not include a PostgreSQL adapter.
-
-Example host configuration:
+For Vercel, add the Neon pooled connection string as `DATABASE_URL` under **Project Settings → Environment Variables** for each deployment environment, then redeploy.
 
 | Field | Value |
 | --- | --- |
 | Framework | Next.js |
 | Install command | `npm ci` |
 | Build command | `npm run build` |
-| Start command | `npm run start` |
-| Node version | `26` |
-| Application port | `3000` |
-| Health check | `GET /login` |
 | `NEXT_PUBLIC_SITE_URL` | Your public HTTPS origin |
-| `ROSTERIQ_DB_PATH` | An absolute path on the persistent volume, such as `/var/lib/rosteriq/rosteriq.sqlite` |
-
-Mount the persistent directory before starting the application and keep it across deployments. Back up the SQLite file and its WAL files consistently. If running multiple instances, provide a stable `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY` shared by every instance; a single instance is recommended for this assessment deployment.
+| `DATABASE_URL` | Neon pooled PostgreSQL connection string; keep it secret |
 
 After deployment, verify the public page and authentication flow rather than relying only on a successful build:
 
@@ -251,7 +249,7 @@ curl -I https://YOUR_PUBLIC_URL/login
 curl -I https://YOUR_PUBLIC_URL/register
 ```
 
-Then register through the deployed UI and confirm that generated roster changes persist after a refresh.
+Then register through the deployed UI and confirm that generated roster changes persist after a refresh. The first request initializes the schema and sample organization in Neon; the first owner must register against that database.
 
 # Assumptions and limitations
 
@@ -263,4 +261,4 @@ Then register through the deployed UI and confirm that generated roster changes 
 - Public holidays are stored and enforced. Configuration supports creating and deleting holidays with automatic regeneration; changing an existing holiday requires deleting and recreating it.
 - The scheduler is a deterministic heuristic, not a global optimization or constraint solver. It may leave gaps or preference warnings when staffing is insufficient.
 - Registration is limited to one owner account per database. Accounts share one organization; there is no tenant isolation, administrative role model, approval workflow, or immutable audit log.
-- SQLite is single-node storage. Concurrent multi-instance deployment and large-scale generation require the scaling changes described above.
+- Local SQLite is intended for development and tests. Vercel production requires `DATABASE_URL` and uses Neon Postgres.

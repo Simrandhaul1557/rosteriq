@@ -288,7 +288,7 @@ export async function registerAction(
   try {
     const passwordHash = await hashPassword(password);
 
-    if (findUserByEmail(email)) {
+    if (await findUserByEmail(email)) {
       recordFailedAttempt(email, ip);
       return {
         status: "error",
@@ -298,7 +298,7 @@ export async function registerAction(
     }
 
     userId = randomUUID();
-    const inserted = insertInitialUser({
+    const inserted = await insertInitialUser({
       id: userId,
       email,
       name,

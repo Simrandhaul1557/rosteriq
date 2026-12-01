@@ -4,15 +4,25 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
 
-import type { SqlValue } from "@backend/lib/auth-db.ts";
 import type { RosterEntry } from "@backend/lib/roster-types.ts";
 
 const temporaryDirectory = mkdtempSync(join(tmpdir(), "rosteriq-test-"));
+delete process.env.DATABASE_URL;
 process.env.ROSTERIQ_DB_PATH = join(temporaryDirectory, "rosteriq.sqlite");
 
-const { findUserByEmail, getDatabase, insertInitialUser } = await import(
-  "@backend/lib/auth-db.ts"
-);
+const {
+  closeDatabaseForTests,
+  executeSqlScript,
+  queryRow,
+  validateDatabaseConfiguration,
+} = await import("@backend/lib/database.ts");
+const {
+  deleteSession,
+  findSessionUser,
+  findUserByEmail,
+  insertInitialUser,
+  insertSession,
+} = await import("@backend/lib/auth-db.ts");
 const { getRosterRun } = await import("@backend/lib/roster-db.ts");
 const { currentMonth, getMonthDays } = await import("@backend/lib/roster-dates.ts");
 const { getEmployeeUnavailability } = await import("@backend/lib/roster-engine.ts");
@@ -38,18 +48,24 @@ const adjacentMonthDate = new Date(Date.UTC(year, monthNumber, 1));
 const adjacentMonth = adjacentMonthDate.toISOString().slice(0, 7);
 let reliefAllocationId = "";
 
-function scalar<T>(sql: string, parameters: SqlValue[] = []): T {
-  return getDatabase().prepare(sql).get(...parameters) as T;
+async function scalar<T extends Record<string, unknown>>(
+  sql: string,
+  parameters: (string | number | null)[] = [],
+): Promise<T> {
+  const result = await queryRow<T>(sql, parameters);
+  assert.ok(result);
+  return result;
 }
 
-function rosterEntryCount(selectedMonth: string): number {
-  return scalar<{ count: number }>(
+async function rosterEntryCount(selectedMonth: string): Promise<number> {
+  const result = await scalar<{ count: number | string }>(
     `SELECT COUNT(*) AS count
      FROM roster_entries
      INNER JOIN rosters ON rosters.id = roster_entries.roster_id
      WHERE rosters.month = ?`,
     [selectedMonth],
-  ).count;
+  );
+  return Number(result.count);
 }
 
 function employeeDay(
@@ -65,11 +81,11 @@ function employeeDay(
 }
 
 after(() => {
-  getDatabase().close();
+  closeDatabaseForTests();
   rmSync(temporaryDirectory, { recursive: true, force: true });
 });
 
-test("registration is atomically limited to the first workspace account", () => {
+test("registration is atomically limited to the first workspace account", async () => {
   const firstAccount = {
     id: "owner-account",
     email: "owner@example.com",
@@ -78,21 +94,53 @@ test("registration is atomically limited to the first workspace account", () => 
     createdAt: "2026-01-01T00:00:00.000Z",
   };
 
-  assert.equal(insertInitialUser(firstAccount), true);
+  assert.equal(await insertInitialUser(firstAccount), true);
   assert.equal(
-    insertInitialUser({
+    await insertInitialUser({
       ...firstAccount,
       id: "second-account",
       email: "second@example.com",
     }),
     false,
   );
-  assert.equal(scalar<{ count: number }>("SELECT COUNT(*) AS count FROM users").count, 1);
-  assert.equal(findUserByEmail(firstAccount.email)?.id, firstAccount.id);
+  assert.equal(
+    Number((await scalar<{ count: number | string }>(
+      "SELECT COUNT(*) AS count FROM users",
+    )).count),
+    1,
+  );
+  assert.equal((await findUserByEmail(firstAccount.email))?.id, firstAccount.id);
 });
 
-test("publication blocks the seeded gap and succeeds after a real relief allocation", () => {
-  const initial = getRosterWorkspaceData(month);
+test("sessions persist and expired sessions are rejected", async () => {
+  const sessionId = "qa-auth-session";
+  const now = Date.now();
+  await insertSession({
+    id: sessionId,
+    userId: "owner-account",
+    expiresAt: now + 60_000,
+    createdAt: new Date(now).toISOString(),
+  });
+
+  assert.deepEqual(await findSessionUser(sessionId, now), {
+    id: "owner-account",
+    name: "Workspace Owner",
+    email: "owner@example.com",
+  });
+  assert.equal(await findSessionUser(sessionId, now + 60_000), undefined);
+  await deleteSession(sessionId);
+  assert.equal(await findSessionUser(sessionId, now), undefined);
+});
+
+test("production requires DATABASE_URL instead of falling back to SQLite", async () => {
+  assert.throws(
+    () => validateDatabaseConfiguration("production", undefined),
+    /DATABASE_URL must be configured/,
+  );
+});
+
+test("publication blocks the seeded gap and succeeds after a real relief allocation", async () => {
+  const initial = await getRosterWorkspaceData(month);
   const gapDate = `${month}-12`;
   const gap = initial.conflicts.find(
     (conflict) =>
@@ -103,7 +151,7 @@ test("publication blocks the seeded gap and succeeds after a real relief allocat
   assert.ok(gap);
   assert.equal(gap.required, 1);
   assert.equal(gap.actual, 0);
-  assert.throws(
+  await assert.rejects(
     () => publishRosterForMonth(month),
     (error) =>
       error instanceof RosterOperationError &&
@@ -125,7 +173,7 @@ test("publication blocks the seeded gap and succeeds after a real relief allocat
   assert.ok(candidate);
 
   reliefAllocationId = "qa-harbor-relief";
-  const resolved = createAllocation({
+  const resolved = await createAllocation({
     id: reliefAllocationId,
     employeeId: candidate.id,
     brandProcessId: "bp-harbor-ndr",
@@ -143,21 +191,21 @@ test("publication blocks the seeded gap and succeeds after a real relief allocat
     false,
   );
 
-  const published = publishRosterForMonth(month);
+  const published = await publishRosterForMonth(month);
   assert.equal(published.run.status, "published");
   assert.ok(published.run.publishedAt);
-  assert.equal(getRosterRun(month)?.status, "published");
+  assert.equal((await getRosterRun(month))?.status, "published");
 });
 
-test("manual edits return a published roster to draft and survive regeneration once", () => {
-  const published = getRosterWorkspaceData(month);
+test("manual edits return a published roster to draft and survive regeneration once", async () => {
+  const published = await getRosterWorkspaceData(month);
   assert.equal(published.run.status, "published");
   const generatedEntry = published.entries.find(
     (entry) => entry.status === "working" && entry.brandId,
   );
   assert.ok(generatedEntry?.brandId);
 
-  const edited = assignBackup({
+  const edited = await assignBackup({
     month,
     date: generatedEntry.date,
     brandId: generatedEntry.brandId,
@@ -178,7 +226,7 @@ test("manual edits return a published roster to draft and survive regeneration o
   assert.equal(editedDay[0].source, "manual");
   assert.equal(editedDay[0].note, "Persistence regression manual override");
 
-  const regenerated = generateRosterForMonth(month);
+  const regenerated = await generateRosterForMonth(month);
   const regeneratedDay = employeeDay(
     regenerated.entries,
     month,
@@ -189,24 +237,24 @@ test("manual edits return a published roster to draft and survive regeneration o
   assert.equal(regeneratedDay[0].source, "manual");
   assert.equal(regeneratedDay[0].brandId, generatedEntry.brandId);
   assert.equal(regeneratedDay[0].note, "Persistence regression manual override");
-  assert.equal(publishRosterForMonth(month).run.status, "published");
+  assert.equal((await publishRosterForMonth(month)).run.status, "published");
 });
 
-test("global workforce changes invalidate other published roster months", () => {
-  getRosterWorkspaceData(adjacentMonth);
-  assert.equal(publishRosterForMonth(adjacentMonth).run.status, "published");
-  assert.equal(getRosterRun(adjacentMonth)?.status, "published");
+test("global workforce changes invalidate other published roster months", async () => {
+  await getRosterWorkspaceData(adjacentMonth);
+  assert.equal((await publishRosterForMonth(adjacentMonth)).run.status, "published");
+  assert.equal((await getRosterRun(adjacentMonth))?.status, "published");
 
-  const changed = updateWeeklyOffAndRegenerate("emp-001", "Sat", month);
+  const changed = await updateWeeklyOffAndRegenerate("emp-001", "Sat", month);
   assert.equal(
     changed.data.employees.find((employee) => employee.id === "emp-001")?.weeklyOff,
     "Sat",
   );
   assert.equal(changed.run.status, "draft");
-  assert.equal(getRosterRun(adjacentMonth)?.status, "draft");
-  assert.equal(getRosterRun(adjacentMonth)?.publishedAt, null);
+  assert.equal((await getRosterRun(adjacentMonth))?.status, "draft");
+  assert.equal((await getRosterRun(adjacentMonth))?.publishedAt, null);
 
-  const ruleChanged = updateRuleAndRegenerate(
+  const ruleChanged = await updateRuleAndRegenerate(
     "bp-harbor-ndr",
     "all_days",
     1,
@@ -218,40 +266,40 @@ test("global workforce changes invalidate other published roster months", () => 
   );
 });
 
-test("holiday creation and deletion regenerate operating-calendar requirements", () => {
-  const before = getRosterWorkspaceData(adjacentMonth);
+test("holiday creation and deletion regenerate operating-calendar requirements", async () => {
+  const before = await getRosterWorkspaceData(adjacentMonth);
   const holidayDate = `${adjacentMonth}-05`;
   assert.equal(before.data.holidays.some((holiday) => holiday.date === holidayDate), false);
 
-  const withHoliday = createHolidayAndRegenerate({
+  const withHoliday = await createHolidayAndRegenerate({
     month: adjacentMonth,
     date: holidayDate,
     name: "Persistence Test Holiday",
   });
   assert.ok(withHoliday.summary.required < before.summary.required);
   assert.equal(
-    scalar<{ count: number }>(
+    Number((await scalar<{ count: number | string }>(
       "SELECT COUNT(*) AS count FROM holidays WHERE date = ?",
       [holidayDate],
-    ).count,
+    )).count),
     1,
   );
 
   const holiday = withHoliday.data.holidays.find((item) => item.date === holidayDate);
   assert.ok(holiday);
-  const withoutHoliday = deleteHolidayAndRegenerate(holiday.id, adjacentMonth);
+  const withoutHoliday = await deleteHolidayAndRegenerate(holiday.id, adjacentMonth);
   assert.equal(withoutHoliday.summary.required, before.summary.required);
   assert.equal(
-    scalar<{ count: number }>(
+    Number((await scalar<{ count: number | string }>(
       "SELECT COUNT(*) AS count FROM holidays WHERE date = ?",
       [holidayDate],
-    ).count,
+    )).count),
     0,
   );
 });
 
-test("availability updates persist and remove incompatible generated assignments", () => {
-  const before = getRosterWorkspaceData(month);
+test("availability updates persist and remove incompatible generated assignments", async () => {
+  const before = await getRosterWorkspaceData(month);
   const workingEntry = before.entries.find(
     (entry) =>
       entry.status === "working" &&
@@ -261,7 +309,7 @@ test("availability updates persist and remove incompatible generated assignments
   assert.ok(workingEntry);
   const date = workingEntry.date.slice(-2);
 
-  const unavailable = setAvailabilityAndRegenerate({
+  const unavailable = await setAvailabilityAndRegenerate({
     id: "qa-unavailable",
     month,
     employeeId: workingEntry.employeeId,
@@ -276,14 +324,14 @@ test("availability updates persist and remove incompatible generated assignments
     false,
   );
   assert.equal(
-    scalar<{ available: number }>(
+    (await scalar<{ available: number }>(
       "SELECT available FROM availability WHERE employee_id = ? AND date = ?",
       [workingEntry.employeeId, workingEntry.date],
-    ).available,
+    )).available,
     0,
   );
 
-  setAvailabilityAndRegenerate({
+  await setAvailabilityAndRegenerate({
     id: "qa-available",
     month,
     employeeId: workingEntry.employeeId,
@@ -292,24 +340,24 @@ test("availability updates persist and remove incompatible generated assignments
     reason: "Persistence regression available",
   });
   assert.equal(
-    scalar<{ count: number }>(
+    Number((await scalar<{ count: number | string }>(
       "SELECT COUNT(*) AS count FROM availability WHERE employee_id = ? AND date = ?",
       [workingEntry.employeeId, workingEntry.date],
-    ).count,
+    )).count),
     1,
   );
   assert.equal(
-    scalar<{ available: number }>(
+    (await scalar<{ available: number }>(
       "SELECT available FROM availability WHERE employee_id = ? AND date = ?",
       [workingEntry.employeeId, workingEntry.date],
-    ).available,
+    )).available,
     1,
   );
 });
 
-test("pending leave persists and deleting relief restores the intentional blocking gap", () => {
+test("pending leave persists and deleting relief restores the intentional blocking gap", async () => {
   const leaveDate = getMonthDays(month)[2];
-  createLeaveAndRegenerate({
+  await createLeaveAndRegenerate({
     month,
     employeeId: "emp-003",
     startDate: leaveDate,
@@ -319,15 +367,15 @@ test("pending leave persists and deleting relief restores the intentional blocki
     reason: "Persistence regression pending request",
   });
   assert.equal(
-    scalar<{ count: number }>(
+    Number((await scalar<{ count: number | string }>(
       `SELECT COUNT(*) AS count FROM leave_requests
        WHERE employee_id = ? AND start_date = ? AND end_date = ? AND status = 'pending'`,
       ["emp-003", leaveDate, leaveDate],
-    ).count,
+    )).count),
     1,
   );
 
-  const withoutRelief = deleteAllocation(reliefAllocationId, month);
+  const withoutRelief = await deleteAllocation(reliefAllocationId, month);
   assert.equal(
     withoutRelief.data.allocations.some(
       (allocation) => allocation.id === reliefAllocationId,
@@ -342,18 +390,19 @@ test("pending leave persists and deleting relief restores the intentional blocki
         conflict.brandProcessId === "bp-harbor-ndr",
     ),
   );
-  assert.throws(() => publishRosterForMonth(month), RosterOperationError);
+  await assert.rejects(() => publishRosterForMonth(month), RosterOperationError);
 });
 
-test("a failed regeneration rolls back both the input mutation and roster replacement", () => {
-  const before = getRosterWorkspaceData(month);
-  const entryCount = rosterEntryCount(month);
-  const leaveCount = scalar<{ count: number }>(
-    "SELECT COUNT(*) AS count FROM leave_requests",
-  ).count;
+test("a failed regeneration rolls back both the input mutation and roster replacement", async () => {
+  const before = await getRosterWorkspaceData(month);
+  const entryCount = await rosterEntryCount(month);
+  const leaveCount = Number(
+    (await scalar<{ count: number | string }>(
+      "SELECT COUNT(*) AS count FROM leave_requests",
+    )).count,
+  );
   const leaveDate = getMonthDays(month)[3];
-  const database = getDatabase();
-  database.exec(`
+  await executeSqlScript(`
     CREATE TRIGGER qa_block_roster_insert
     BEFORE INSERT ON roster_entries
     WHEN NEW.roster_id = 'roster-${month}'
@@ -363,7 +412,7 @@ test("a failed regeneration rolls back both the input mutation and roster replac
   `);
 
   try {
-    assert.throws(
+    await assert.rejects(
       () =>
         createLeaveAndRegenerate({
           month,
@@ -377,14 +426,16 @@ test("a failed regeneration rolls back both the input mutation and roster replac
       /QA roster insert failure/,
     );
   } finally {
-    database.exec("DROP TRIGGER IF EXISTS qa_block_roster_insert");
+    await executeSqlScript("DROP TRIGGER IF EXISTS qa_block_roster_insert");
   }
 
-  assert.equal(rosterEntryCount(month), entryCount);
+  assert.equal(await rosterEntryCount(month), entryCount);
   assert.equal(
-    scalar<{ count: number }>("SELECT COUNT(*) AS count FROM leave_requests").count,
+    Number((await scalar<{ count: number | string }>(
+      "SELECT COUNT(*) AS count FROM leave_requests",
+    )).count),
     leaveCount,
   );
-  assert.equal(getRosterRun(month)?.generatedAt, before.run.generatedAt);
-  assert.ok(generateRosterForMonth(month).entries.length > 0);
+  assert.equal((await getRosterRun(month))?.generatedAt, before.run.generatedAt);
+  assert.ok((await generateRosterForMonth(month)).entries.length > 0);
 });

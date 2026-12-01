@@ -117,7 +117,7 @@ export async function authenticateUser(
   email: string,
   password: string,
 ): Promise<AuthUser | null> {
-  const user = findUserByEmail(email);
+  const user = await findUserByEmail(email);
 
   if (!user) {
     // Perform the same expensive derivation for unknown emails as for real users.
@@ -148,7 +148,9 @@ function cleanExpiredSessionsOpportunistically(now: number): void {
   }
 
   lastSessionCleanupAt = now;
-  deleteExpiredSessions(now);
+  void deleteExpiredSessions(now).catch((error: unknown) => {
+    console.error("Failed to clean up expired sessions.", error);
+  });
 }
 
 export async function createSession(userId: string): Promise<void> {
@@ -157,7 +159,7 @@ export async function createSession(userId: string): Promise<void> {
   const sessionId = hashSessionToken(token);
 
   cleanExpiredSessionsOpportunistically(now);
-  insertSession({
+  await insertSession({
     id: sessionId,
     userId,
     expiresAt: now + SESSION_MAX_AGE_SECONDS * 1000,
@@ -172,8 +174,7 @@ export async function createSession(userId: string): Promise<void> {
 }
 
 export async function getCurrentUser(): Promise<AuthUser | null> {
-  // Session expiry and the synchronous SQLite lookup must run per request,
-  // never against the timestamp captured by the prerender.
+  // Session expiry and database reads must run per request, not during prerender.
   await connection();
 
   const cookieStore = await cookies();
@@ -186,7 +187,7 @@ export async function getCurrentUser(): Promise<AuthUser | null> {
   const now = Date.now();
   cleanExpiredSessionsOpportunistically(now);
 
-  return findSessionUser(hashSessionToken(token), now) ?? null;
+  return (await findSessionUser(hashSessionToken(token), now)) ?? null;
 }
 
 export async function deleteCurrentSession(): Promise<void> {
@@ -195,7 +196,7 @@ export async function deleteCurrentSession(): Promise<void> {
 
   try {
     if (token) {
-      deleteSession(hashSessionToken(token));
+      await deleteSession(hashSessionToken(token));
     }
   } catch (error) {
     console.error("Failed to delete the current session.", error);
